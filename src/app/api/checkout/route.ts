@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { quoteFees, type PaymentMethod } from "@/lib/pricing";
 import { currentUser } from "@/lib/server/auth";
 import { resolveCatalogEvent } from "@/lib/server/catalog";
-import { ConfigError, demoPayAllowed, hosted, publicRequestOrigin, supabaseConfigured } from "@/lib/server/env";
+import { demoPayAllowed, hosted, publicRequestOrigin, supabaseConfigured } from "@/lib/server/env";
 import { fulfillOrder } from "@/lib/server/fulfill";
 import { getProvider, listProviders } from "@/lib/server/payments";
 import { allowCheckout, clientIp } from "@/lib/server/rate-limit";
@@ -19,22 +19,41 @@ import {
   type OrderRow,
 } from "@/lib/server/store";
 
+export const maxDuration = 30;
+
+function checkoutJson(
+  body: unknown,
+  init: { status?: number; t0: number; processorMs?: number; ipLimit?: number },
+) {
+  const processorMs = init.processorMs ?? 0;
+  const appMs = Math.max(0, Date.now() - init.t0 - processorMs);
+  const res = NextResponse.json(body, { status: init.status ?? 200 });
+  const timing = [`app;dur=${appMs}`];
+  if (init.processorMs != null) timing.push(`processor;dur=${processorMs}`);
+  res.headers.set("Server-Timing", timing.join(", "));
+  if (init.ipLimit) res.headers.set("X-RateLimit-Limit", String(init.ipLimit));
+  return res;
+}
+
 export async function POST(req: Request) {
+  const t0 = Date.now();
   const gate = allowCheckout(clientIp(req));
   if (!gate.ok) {
-    return NextResponse.json({ error: gate.error }, { status: gate.status });
+    return checkoutJson({ error: gate.error }, { status: gate.status, t0 });
   }
 
+  const ipLimit = gate.ipLimit;
+
   if (hosted() && !listProviders().some((p) => p.serverEnabled)) {
-    return NextResponse.json(
+    return checkoutJson(
       { error: "El cobro en producción requiere credenciales del procesador (MOBBEX_API_KEY / MOBBEX_ACCESS_TOKEN). El pago demo no corre en Vercel." },
-      { status: 503 },
+      { status: 503, t0, ipLimit },
     );
   }
   if (hosted() && !supabaseConfigured()) {
-    return NextResponse.json(
+    return checkoutJson(
       { error: "Falta SUPABASE_URL y SUPABASE_SERVICE_ROLE_KEY para persistir órdenes." },
-      { status: 503 },
+      { status: 503, t0, ipLimit },
     );
   }
 
@@ -49,12 +68,12 @@ export async function POST(req: Request) {
   };
 
   const event = await resolveCatalogEvent(body.eventSlug || "neon");
-  if (!event) return NextResponse.json({ error: "Evento no encontrado" }, { status: 404 });
+  if (!event) return checkoutJson({ error: "Evento no encontrado" }, { status: 404, t0, ipLimit });
   const live = Boolean(event.organizerId);
   if (live && event.status !== "on_sale") {
-    return NextResponse.json(
+    return checkoutJson(
       { error: event.status === "sold_out" ? "Entradas agotadas" : "El evento no está a la venta" },
-      { status: 409 },
+      { status: 409, t0, ipLimit },
     );
   }
 
@@ -69,7 +88,7 @@ export async function POST(req: Request) {
     .filter((i) => i.qty > 0);
 
   if (items.length === 0) {
-    return NextResponse.json({ error: "Elegí al menos una entrada" }, { status: 400 });
+    return checkoutJson({ error: "Elegí al menos una entrada" }, { status: 400, t0, ipLimit });
   }
 
   const subtotal = items.reduce((s, i) => s + i.qty * i.unitPrice, 0);
@@ -93,7 +112,7 @@ export async function POST(req: Request) {
   const user = await currentUser();
   const email = (body.email || user?.email || "").trim().toLowerCase();
   if (!email || !email.includes("@")) {
-    return NextResponse.json({ error: "Necesitamos un email válido" }, { status: 400 });
+    return checkoutJson({ error: "Necesitamos un email válido" }, { status: 400, t0, ipLimit });
   }
 
   const order: OrderRow = {
@@ -129,9 +148,9 @@ export async function POST(req: Request) {
   };
 
   if (provider.serverEnabled() && organizerId && !(await provider.organizerReady(organizerId))) {
-    return NextResponse.json(
+    return checkoutJson(
       { error: `El organizador todavía no conectó ${provider.label}. No se puede cobrar el split.` },
-      { status: 503 },
+      { status: 503, t0, ipLimit },
     );
   }
 
@@ -144,7 +163,7 @@ export async function POST(req: Request) {
       1,
     );
     if (!reserved.ok) {
-      return NextResponse.json({ error: reserved.error }, { status: 409 });
+      return checkoutJson({ error: reserved.error }, { status: 409, t0, ipLimit });
     }
     order.reserved = true;
   }
@@ -154,46 +173,54 @@ export async function POST(req: Request) {
   } catch (err) {
     if (order.reserved) await releaseOrder(order, "mp_error").catch(() => null);
     const message = err instanceof Error ? err.message : "No se pudo guardar la orden";
-    return NextResponse.json({ error: message }, { status: 503 });
+    return checkoutJson({ error: message }, { status: 503, t0, ipLimit });
   }
 
   const origin = publicRequestOrigin(req);
 
   if (provider.serverEnabled()) {
     try {
+      const pay0 = Date.now();
       const checkout = await provider.createCheckout(order, `${event.title} — entradas`, origin);
+      const processorMs = Date.now() - pay0;
       if (checkout) {
         order.mpPreferenceId = checkout.id;
         await putOrder(order);
-        return NextResponse.json({
-          orderId: order.id,
-          viewToken: order.viewToken,
-          checkoutUrl: checkout.url,
-          mode: provider.id,
-        });
+        return checkoutJson(
+          {
+            orderId: order.id,
+            viewToken: order.viewToken,
+            checkoutUrl: checkout.url,
+            mode: provider.id,
+          },
+          { t0, processorMs, ipLimit },
+        );
       }
     } catch (err) {
       await releaseOrder(order, "mp_error").catch(() => null);
-      return NextResponse.json(
+      return checkoutJson(
         { error: err instanceof Error ? err.message : "No se pudo crear el pago" },
-        { status: 502 },
+        { status: 502, t0, ipLimit },
       );
     }
   }
 
   if (!demoPayAllowed()) {
     await releaseOrder(order, "mp_error").catch(() => null);
-    return NextResponse.json({ error: "El procesador de pagos no está configurado." }, { status: 503 });
+    return checkoutJson({ error: "El procesador de pagos no está configurado." }, { status: 503, t0, ipLimit });
   }
 
   order.status = "paid";
   await putOrder(order);
   await fulfillOrder(order.id);
-  return NextResponse.json({
-    orderId: order.id,
-    viewToken: order.viewToken,
-    checkoutUrl: `/confirmacion?order=${encodeURIComponent(order.id)}&t=${encodeURIComponent(order.viewToken)}`,
-    mode: "demo",
-    quote,
-  });
+  return checkoutJson(
+    {
+      orderId: order.id,
+      viewToken: order.viewToken,
+      checkoutUrl: `/confirmacion?order=${encodeURIComponent(order.id)}&t=${encodeURIComponent(order.viewToken)}`,
+      mode: "demo",
+      quote,
+    },
+    { t0, ipLimit },
+  );
 }

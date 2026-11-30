@@ -44,11 +44,21 @@ function headers() {
   };
 }
 
+/** Corta Mobbex lento para no colgar la función (Vercel) ni al comprador. */
+const MOBBEX_TIMEOUT_MS = 12_000;
+
 async function mobbexFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`https://api.mobbex.com/p${path}`, {
-    ...init,
-    headers: { ...headers(), ...(init?.headers || {}) },
-  });
+  let res: Response;
+  try {
+    res = await fetch(`https://api.mobbex.com/p${path}`, {
+      ...init,
+      headers: { ...headers(), ...(init?.headers || {}) },
+      signal: init?.signal ?? AbortSignal.timeout(MOBBEX_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const timedOut = err instanceof Error && (err.name === "TimeoutError" || err.name === "AbortError");
+    throw new Error(timedOut ? `Mobbex no respondió en ${MOBBEX_TIMEOUT_MS / 1000}s` : err instanceof Error ? err.message : "Mobbex falló");
+  }
   const text = await res.text();
   let json: { result?: boolean; data?: T; error?: string } | null = null;
   try {

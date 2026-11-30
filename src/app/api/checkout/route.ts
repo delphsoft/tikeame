@@ -5,7 +5,7 @@ import { resolveCatalogEvent } from "@/lib/server/catalog";
 import { ConfigError, demoPayAllowed, hosted, publicRequestOrigin, supabaseConfigured } from "@/lib/server/env";
 import { fulfillOrder } from "@/lib/server/fulfill";
 import { getProvider, listProviders } from "@/lib/server/payments";
-import { clientIp, rateLimit } from "@/lib/server/rate-limit";
+import { allowCheckout, clientIp } from "@/lib/server/rate-limit";
 import { expireStalePending, releaseOrder, RESERVATION_MINUTES } from "@/lib/server/settle";
 import {
   getOrganizerProfile,
@@ -20,8 +20,9 @@ import {
 } from "@/lib/server/store";
 
 export async function POST(req: Request) {
-  if (!rateLimit(`checkout:${clientIp(req)}`, 20, 15 * 60 * 1000)) {
-    return NextResponse.json({ error: "Demasiados intentos. Probá en un rato." }, { status: 429 });
+  const gate = allowCheckout(clientIp(req));
+  if (!gate.ok) {
+    return NextResponse.json({ error: gate.error }, { status: gate.status });
   }
 
   if (hosted() && !listProviders().some((p) => p.serverEnabled)) {

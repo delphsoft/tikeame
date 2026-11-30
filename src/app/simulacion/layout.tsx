@@ -2,9 +2,10 @@ import type { Metadata } from "next";
 import { pageMeta } from "@/lib/seo";
 
 export const metadata: Metadata = pageMeta({
-  title: "Simulación de comisiones",
-  description: "Qué paga el público y qué le queda al organizador en Tickeame vs otras ticketeras.",
+  title: "Simulación interna",
+  description: "Uso interno Tickeame.",
   path: "/simulacion",
+  index: false,
 });
 
 export default function Layout({ children }: { children: React.ReactNode }) {
